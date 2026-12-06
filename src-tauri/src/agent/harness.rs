@@ -63,6 +63,7 @@ impl HarnessConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct HarnessResult {
     pub run_id: String,
     pub status: String,
@@ -70,6 +71,7 @@ pub struct HarnessResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
 pub struct AgentRunRecord {
     pub run_id: String,
     pub task_prompt: String,
@@ -81,6 +83,7 @@ pub struct AgentRunRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
 pub struct AgentStepRecord {
     pub step_id: i64,
     pub run_id: String,
@@ -94,6 +97,7 @@ pub struct AgentStepRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AgentRunTrace {
     pub run: AgentRunRecord,
     pub steps: Vec<AgentStepRecord>,
@@ -267,16 +271,30 @@ where
                 .filter(|id| !seen_ids.contains(id))
                 .collect();
 
-            if !unknown_ids.is_empty() && !grounding_retried {
-                grounding_retried = true;
-                messages.push(json!({
-                    "role": "user",
-                    "content": format!(
-                        "Verification failed: You cited unknown IDs [{}]. Remove unverified claims or query tools again.",
-                        unknown_ids.join(", ")
-                    )
-                }));
-                continue;
+            if !unknown_ids.is_empty() {
+                if !grounding_retried {
+                    grounding_retried = true;
+                    messages.push(json!({
+                        "role": "user",
+                        "content": format!(
+                            "Verification failed: You cited unknown IDs [{}]. Remove unverified claims or query tools again.",
+                            unknown_ids.join(", ")
+                        )
+                    }));
+                    continue;
+                }
+
+                // Never mark a run `completed` when the model still cites unverified IDs after retry.
+                let unverified_msg = format!(
+                    "Verification failed after retry: response still cited unverified IDs [{}].",
+                    unknown_ids.join(", ")
+                );
+                let _ = update_run_status(pool, &run_id, "unverified", Some(&unverified_msg)).await;
+                return HarnessResult {
+                    run_id,
+                    status: "unverified".to_string(),
+                    output: unverified_msg,
+                };
             }
 
             let _ = update_run_status(pool, &run_id, "completed", Some(&response.content)).await;
@@ -289,7 +307,7 @@ where
 
         for call in &response.tool_calls {
             let signature = format!("{}:{}", call.name, call.raw_arguments);
-            let (observation, is_error, args_for_label) =
+            let (observation, is_error, args_for_label, effective_args_json) =
                 if last_tool_signature.as_deref() == Some(signature.as_str()) {
                     let parsed = serde_json::from_str::<Value>(&call.raw_arguments)
                         .unwrap_or_else(|_| json!({}));
@@ -298,6 +316,7 @@ where
                             .to_string(),
                         true,
                         parsed,
+                        call.raw_arguments.clone(),
                     )
                 } else {
                     last_tool_signature = Some(signature);
@@ -309,18 +328,28 @@ where
                                 effective_time_range,
                                 effective_source_filter,
                             );
+                            let effective_json = serde_json::to_string(&parsed_args)
+                                .unwrap_or_else(|_| call.raw_arguments.clone());
                             let raw_obs = tools::dispatch_tool(pool, &call.name, &parsed_args).await;
                             let obs = truncate_with_marker(&raw_obs, MAX_OBSERVATION_CHARS);
                             let err_flag = obs.starts_with("Error: ");
-                            for id in extract_bracket_ids(&obs) {
-                                seen_ids.insert(id);
+                            // Only trust `[ID: ...]` tags emitted by structured database tools,
+                            // never arbitrary text from `read_workspace_file` (prevents prompt injection).
+                            if matches!(
+                                call.name.as_str(),
+                                "search_memories" | "get_connected_nodes" | "get_recent_timeline"
+                            ) {
+                                for id in extract_bracket_ids(&obs) {
+                                    seen_ids.insert(id);
+                                }
                             }
-                            (obs, err_flag, parsed_args)
+                            (obs, err_flag, parsed_args, effective_json)
                         }
                         Err(err) => (
                             format!("Error: invalid JSON tool arguments: {err}"),
                             true,
                             json!({}),
+                            call.raw_arguments.clone(),
                         ),
                     }
                 };
@@ -338,7 +367,7 @@ where
             .bind(step_index as i64)
             .bind(&display_label)
             .bind(&call.name)
-            .bind(&call.raw_arguments)
+            .bind(&effective_args_json)
             .bind(&observation)
             .bind(if is_error { 1_i64 } else { 0_i64 })
             .bind(&step_ts)
@@ -399,8 +428,14 @@ fn inject_scope_filters(
         return;
     }
     if let Some(obj) = args.as_object_mut() {
-        obj.insert("time_range".to_string(), json!(time_range));
-        obj.insert("source_filter".to_string(), json!(source_filter));
+        // Only override when the caller's scope is restrictive (`!= "all"`),
+        // so a narrower LLM filter (e.g. `time_range: "24h"`) is never widened.
+        if !time_range.eq_ignore_ascii_case("all") {
+            obj.insert("time_range".to_string(), json!(time_range));
+        }
+        if !source_filter.eq_ignore_ascii_case("all") {
+            obj.insert("source_filter".to_string(), json!(source_filter));
+        }
     }
 }
 
@@ -787,5 +822,57 @@ mod tests {
         assert!(!trace.steps[0].is_error);
         assert_eq!(trace.steps[1].step_index, 2);
         assert!(trace.steps[1].is_error);
+    }
+
+    #[tokio::test]
+    async fn persistent_hallucinated_citations_return_unverified_and_scope_does_not_widen() {
+        let db = setup_db().await;
+
+        let script = Arc::new(Mutex::new(VecDeque::from(vec![
+            Ok(AssistantResponse {
+                content: String::new(),
+                tool_calls: vec![AssistantToolCall {
+                    id: "call_1".into(),
+                    name: "get_recent_timeline".into(),
+                    raw_arguments: r#"{"limit":3,"time_range":"24h"}"#.into(),
+                }],
+                raw_message: json!({"role": "assistant", "tool_calls": []}),
+            }),
+            Ok(AssistantResponse {
+                content: "Claiming [ID: r-hallucinated-1] happened.".into(),
+                tool_calls: vec![],
+                raw_message: json!({"role": "assistant", "content": "Claiming [ID: r-hallucinated-1] happened."}),
+            }),
+            Ok(AssistantResponse {
+                content: "Still claiming [ID: r-hallucinated-2] happened.".into(),
+                tool_calls: vec![],
+                raw_message: json!({"role": "assistant", "content": "Still claiming [ID: r-hallucinated-2] happened."}),
+            }),
+        ])));
+
+        let result = execute_harness_with_completion(
+            &db,
+            &test_config(6),
+            "Summarize",
+            "all",
+            "all",
+            |_msgs, _tools| {
+                let next = script.lock().unwrap().pop_front().expect("scripted turn");
+                async move { next }
+            },
+        )
+        .await;
+
+        assert_eq!(result.status, "unverified");
+        assert!(result.output.contains("r-hallucinated-2"));
+
+        let trace = get_agent_run_trace(&db, &result.run_id)
+            .await
+            .expect("query trace")
+            .expect("trace exists");
+        assert_eq!(trace.run.status, "unverified");
+        // Caller passed "all", so LLM's narrower "24h" must be preserved in logged effective args
+        assert_eq!(trace.steps[0].display_label, "Reviewing recent timeline (24h)");
+        assert!(trace.steps[0].tool_args.as_deref().unwrap_or("").contains("24h"));
     }
 }

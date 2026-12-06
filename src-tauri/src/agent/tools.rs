@@ -274,7 +274,7 @@ pub fn get_display_label(tool_name: &str, args: &Value) -> String {
     }
 }
 
-/// Search `rollups` (and `notes` if room remains) using case-insensitive `LIKE` matching.
+/// Search `rollups` (and `notes` if room remains) using tokenized case-insensitive matching.
 pub async fn search_memories(
     pool: &SqlitePool,
     query: &str,
@@ -293,32 +293,49 @@ pub async fn search_memories(
     };
     let source = normalize_source_filter(source_filter);
     let capped_limit = limit.clamp(1, MAX_QUERY_LIMIT) as i64;
-    let like_pattern = format!("%{}%", trimmed.to_lowercase());
 
-    let rollups = match sqlx::query_as::<_, MemoryRollupRow>(
+    let tokens = tokenize_search_query(trimmed);
+    if tokens.is_empty() {
+        return "Error: query must not be empty.".to_string();
+    }
+
+    // Build parameterized AND clause across tokens so non-adjacent multi-word queries
+    // (e.g. "OAuth token bug") match "Fixed OAuth refresh token expiration bug".
+    let mut rollup_clauses = Vec::with_capacity(tokens.len());
+    for idx in 0..tokens.len() {
+        let p = idx + 1;
+        rollup_clauses.push(format!(
+            "(LOWER(r.title) LIKE ?{p} OR LOWER(r.summary_md) LIKE ?{p} OR LOWER(COALESCE(r.key_points, '')) LIKE ?{p} OR LOWER(COALESCE(r.workstream_slug, '')) LIKE ?{p})"
+        ));
+    }
+    let cutoff_param = tokens.len() + 1;
+    let source_param = tokens.len() + 2;
+    let limit_param = tokens.len() + 3;
+
+    let rollup_sql = format!(
         r#"
         SELECT r.id, r.window_end, r.title, r.summary_md, r.workstream_slug, t.source
         FROM rollups r
         JOIN tasks t ON r.task_id = t.id
-        WHERE (
-            LOWER(r.title) LIKE ?1
-            OR LOWER(r.summary_md) LIKE ?1
-            OR LOWER(COALESCE(r.key_points, '')) LIKE ?1
-            OR LOWER(COALESCE(r.workstream_slug, '')) LIKE ?1
-        )
-        AND (?2 IS NULL OR r.window_end >= ?2)
-        AND (?3 IS NULL OR LOWER(t.source) = LOWER(?3))
+        WHERE ({})
+          AND (?{cutoff_param} IS NULL OR r.window_end >= ?{cutoff_param})
+          AND (?{source_param} IS NULL OR LOWER(t.source) = LOWER(?{source_param}))
         ORDER BY r.window_end DESC
-        LIMIT ?4
+        LIMIT ?{limit_param}
         "#,
-    )
-    .bind(&like_pattern)
-    .bind(&cutoff)
-    .bind(&source)
-    .bind(capped_limit)
-    .fetch_all(pool)
-    .await
-    {
+        rollup_clauses.join(" AND ")
+    );
+
+    let mut rollup_query = sqlx::query_as::<_, MemoryRollupRow>(&rollup_sql);
+    for tok in &tokens {
+        rollup_query = rollup_query.bind(format!("%{tok}%"));
+    }
+    rollup_query = rollup_query
+        .bind(&cutoff)
+        .bind(&source)
+        .bind(capped_limit);
+
+    let rollups = match rollup_query.fetch_all(pool).await {
         Ok(rows) => rows,
         Err(err) => return format!("Error: failed to search rollups: {err}"),
     };
@@ -337,25 +354,32 @@ pub async fn search_memories(
 
     let remaining = capped_limit - (lines.len() as i64);
     if remaining > 0 {
-        let notes = match sqlx::query_as::<_, MemoryNoteRow>(
+        let note_clauses: Vec<String> = (0..tokens.len())
+            .map(|idx| format!("LOWER(n.content) LIKE ?{}", idx + 1))
+            .collect();
+        // Normalize SQLite `datetime('now')` space separator (0x20) to RFC-3339 `'T'` (0x54)
+        // so same-day comparisons against RFC-3339 `cutoff` never silently miss today's notes.
+        let note_sql = format!(
             r#"
             SELECT n.id, n.timestamp, n.content, n.app_name, t.source
             FROM notes n
             JOIN tasks t ON n.task_id = t.id
-            WHERE LOWER(n.content) LIKE ?1
-              AND (?2 IS NULL OR n.timestamp >= ?2)
-              AND (?3 IS NULL OR LOWER(t.source) = LOWER(?3))
-            ORDER BY n.timestamp DESC
-            LIMIT ?4
+            WHERE ({})
+              AND (?{cutoff_param} IS NULL OR REPLACE(n.timestamp, ' ', 'T') >= ?{cutoff_param})
+              AND (?{source_param} IS NULL OR LOWER(t.source) = LOWER(?{source_param}))
+            ORDER BY REPLACE(n.timestamp, ' ', 'T') DESC
+            LIMIT ?{limit_param}
             "#,
-        )
-        .bind(&like_pattern)
-        .bind(&cutoff)
-        .bind(&source)
-        .bind(remaining)
-        .fetch_all(pool)
-        .await
-        {
+            note_clauses.join(" AND ")
+        );
+
+        let mut note_query = sqlx::query_as::<_, MemoryNoteRow>(&note_sql);
+        for tok in &tokens {
+            note_query = note_query.bind(format!("%{tok}%"));
+        }
+        note_query = note_query.bind(&cutoff).bind(&source).bind(remaining);
+
+        let notes = match note_query.fetch_all(pool).await {
             Ok(rows) => rows,
             Err(err) => return format!("Error: failed to search notes: {err}"),
         };
@@ -409,8 +433,8 @@ pub async fn get_connected_nodes_filtered(
           AND (?2 IS NULL OR last_seen >= ?2)
           AND (
               ?3 IS NULL
-              OR LOWER(source_entity) LIKE ?3
-              OR LOWER(target_entity) LIKE ?3
+              OR (source_entity = ?1 AND LOWER(target_entity) LIKE ?3)
+              OR (target_entity = ?1 AND LOWER(source_entity) LIKE ?3)
               OR LOWER(relation_type) = LOWER(?4)
           )
         ORDER BY weight DESC, last_seen DESC
@@ -502,7 +526,8 @@ pub async fn get_recent_timeline(
 }
 
 /// Read a UTF-8 file inside `TASKFLOW_WORKSPACE_ROOT` (or `current_dir()`),
-/// rejecting path traversal or symlink escapes and truncating at 4,000 chars.
+/// rejecting path traversal, symlink escapes, and sensitive secret files,
+/// streaming at most 32 KiB and truncating at 4,000 chars.
 pub fn read_workspace_file(path: &str) -> String {
     let root = match std::env::var("TASKFLOW_WORKSPACE_ROOT") {
         Ok(val) if !val.trim().is_empty() => PathBuf::from(val),
@@ -514,7 +539,34 @@ pub fn read_workspace_file(path: &str) -> String {
     read_workspace_file_in_root(&root, path)
 }
 
+fn is_sensitive_workspace_path(rel_path: &Path) -> bool {
+    for component in rel_path.components() {
+        let name = component.as_os_str().to_string_lossy().to_ascii_lowercase();
+        if name == ".git" || name == ".ssh" || name == ".aws" {
+            return true;
+        }
+        if name == ".env"
+            || name.starts_with(".env.")
+            || name == "opencode.json"
+            || name == "credentials.json"
+            || name == "id_rsa"
+            || name == "id_ed25519"
+            || name.starts_with("secrets.")
+        {
+            return true;
+        }
+        for ext in [".key", ".pem", ".p12", ".pfx", ".sqlite", ".sqlite-wal", ".sqlite-shm", ".db"] {
+            if name.ends_with(ext) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn read_workspace_file_in_root(root: &Path, path: &str) -> String {
+    use std::io::Read;
+
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return "Error: path must not be empty.".to_string();
@@ -541,10 +593,59 @@ fn read_workspace_file_in_root(root: &Path, path: &str) -> String {
         return format!("Error: path '{trimmed}' escapes the workspace root.");
     }
 
-    match std::fs::read_to_string(&canonical_target) {
-        Ok(contents) => truncate_with_marker(&contents, MAX_FILE_CHARS),
-        Err(err) => format!("Error: failed to read file '{trimmed}': {err}"),
+    let rel_from_root = canonical_target
+        .strip_prefix(&canonical_root)
+        .unwrap_or(req_path);
+    if is_sensitive_workspace_path(rel_from_root) {
+        return format!("Error: reading sensitive file '{trimmed}' is not permitted.");
     }
+
+    // Bound read to 32 KiB (+1 byte to detect truncation) so huge files cannot OOM.
+    const MAX_READ_BYTES: u64 = 32 * 1024;
+    let file = match std::fs::File::open(&canonical_target) {
+        Ok(f) => f,
+        Err(err) => return format!("Error: failed to read file '{trimmed}': {err}"),
+    };
+    let mut buf = Vec::new();
+    if let Err(err) = file.take(MAX_READ_BYTES + 1).read_to_end(&mut buf) {
+        return format!("Error: failed to read file '{trimmed}': {err}");
+    }
+    let byte_truncated = buf.len() as u64 > MAX_READ_BYTES;
+    if byte_truncated {
+        buf.truncate(MAX_READ_BYTES as usize);
+    }
+
+    if buf.contains(&0) {
+        return format!("Error: file '{trimmed}' appears to be binary.");
+    }
+
+    let contents = String::from_utf8_lossy(&buf);
+    let out = truncate_with_marker(&contents, MAX_FILE_CHARS);
+    if byte_truncated && !out.ends_with("...[truncated]") {
+        format!("{out}...[truncated]")
+    } else {
+        out
+    }
+}
+
+fn tokenize_search_query(query: &str) -> Vec<String> {
+    const STOPWORDS: &[&str] = &[
+        "a", "an", "the", "in", "on", "at", "to", "for", "of", "and", "or", "is", "was",
+        "with", "by", "that", "this", "it", "from", "as", "be",
+    ];
+    let mut tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '-' | '.' | '/' | ':' | '#')).to_lowercase())
+        .filter(|w| w.len() > 1 && !STOPWORDS.contains(&w.as_str()))
+        .take(6)
+        .collect();
+    if tokens.is_empty() {
+        let fallback = query.trim().to_lowercase();
+        if !fallback.is_empty() {
+            tokens.push(fallback);
+        }
+    }
+    tokens
 }
 
 fn cutoff_timestamp(time_range: &str) -> Result<Option<String>, String> {
@@ -715,6 +816,84 @@ mod tests {
         assert_eq!(
             get_display_label("read_workspace_file", &json!({"path": "README.md"})),
             "Reading workspace file 'README.md'"
+        );
+    }
+
+    #[test]
+    fn read_workspace_file_blocks_sensitive_secret_files() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "taskflow_agent_secret_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&temp_dir).expect("create temp root");
+
+        for secret in [".env", ".env.local", "opencode.json", "taskflow.sqlite", "server.key"] {
+            std::fs::write(temp_dir.join(secret), "SECRET_TOKEN=12345").expect("write secret");
+            let res = read_workspace_file_in_root(&temp_dir, secret);
+            assert!(
+                res.starts_with("Error: reading sensitive file"),
+                "expected secret denial for {secret}, got: {res}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn search_memories_handles_multiword_and_sqlite_space_timestamps_and_neighbor_filter() {
+        let db = setup_db().await;
+        let now_space = Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let now_rfc = Utc::now().to_rfc3339();
+
+        db.execute(
+            "INSERT INTO tasks (id, title, source, status, created_at) VALUES \
+             ('t1', 'Daily', 'memory', 'active', '2026-12-01T00:00:00+00:00')",
+        )
+        .await
+        .expect("seed task");
+
+        sqlx::query(
+            "INSERT INTO rollups (id, task_id, window_start, window_end, title, summary_md, workstream_slug) VALUES \
+             ('r-oauth', 't1', ?1, ?1, 'Fixed OAuth refresh token expiration bug', 'Added JWT buffer', 'AuthService')",
+        )
+        .bind(&now_rfc)
+        .execute(&db)
+        .await
+        .expect("seed rollup");
+
+        sqlx::query(
+            "INSERT INTO notes (id, task_id, content, app_name, timestamp) VALUES \
+             ('n-today', 't1', 'Debugged OAuth token bug in staging', 'Cursor', ?1)",
+        )
+        .bind(&now_space)
+        .execute(&db)
+        .await
+        .expect("seed note");
+
+        // Non-adjacent multi-word query must match BOTH the rollup and today's space-timestamped note under 24h
+        let res = search_memories(&db, "OAuth token bug", 10, "24h", "all").await;
+        assert!(res.contains("[ID: r-oauth]"), "expected rollup match: {res}");
+        assert!(res.contains("[ID: n-today]"), "expected today's note match: {res}");
+
+        // Neighbor-only source_filter must NOT match node_id itself
+        sqlx::query(
+            "INSERT INTO graph_edges (source_entity, target_entity, relation_type, weight, time_bucket, last_seen) VALUES \
+             ('Projects/TaskFlow', 'Apps/cursor', 'used_tool', 5.0, '2026-12', ?1), \
+             ('Projects/TaskFlow', 'Sites/github.com', 'visited_site', 3.0, '2026-12', ?1)",
+        )
+        .bind(&now_rfc)
+        .execute(&db)
+        .await
+        .expect("seed edges");
+
+        let only_sites = get_connected_nodes_filtered(&db, "Projects/TaskFlow", "all", "sites/").await;
+        assert!(only_sites.contains("[ID: Sites/github.com]"));
+        assert!(!only_sites.contains("[ID: Apps/cursor]"));
+
+        let self_filter = get_connected_nodes_filtered(&db, "Projects/TaskFlow", "all", "taskflow").await;
+        assert!(
+            self_filter.starts_with("No connected nodes found"),
+            "filtering by node_id itself must not match unrelated neighbors: {self_filter}"
         );
     }
 }

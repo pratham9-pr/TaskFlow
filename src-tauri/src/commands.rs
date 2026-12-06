@@ -2167,7 +2167,43 @@ pub async fn run_agent_harness(
     source_filter: Option<String>,
     max_steps: Option<usize>,
 ) -> Result<crate::agent::harness::HarnessResult, String> {
-    let mut config = crate::agent::harness::HarnessConfig::from_env()?;
+    let mut config = match load_summary_settings(&state.db, true).await {
+        Ok(settings)
+            if settings.mode == "cloud_ai"
+                && !settings.cloud_api_key.trim().is_empty()
+                && !settings.cloud_base_url.trim().is_empty() =>
+        {
+            crate::agent::harness::HarnessConfig {
+                api_key: settings.cloud_api_key,
+                base_url: settings.cloud_base_url,
+                model: if settings.cloud_model.trim().is_empty() {
+                    "gpt-4o-mini".to_string()
+                } else {
+                    settings.cloud_model
+                },
+                max_steps: 8,
+            }
+        }
+        Ok(settings)
+            if settings.mode == "local_ai" && !settings.ollama_url.trim().is_empty() =>
+        {
+            let ollama_v1 = format!(
+                "{}/v1",
+                settings.ollama_url.trim().trim_end_matches('/')
+            );
+            crate::agent::harness::HarnessConfig {
+                api_key: "ollama".to_string(),
+                base_url: ollama_v1,
+                model: if settings.ollama_model.trim().is_empty() {
+                    "llama3.1:8b".to_string()
+                } else {
+                    settings.ollama_model
+                },
+                max_steps: 8,
+            }
+        }
+        _ => crate::agent::harness::HarnessConfig::from_env()?,
+    };
     if let Some(steps) = max_steps {
         config.max_steps = steps.clamp(1, 16);
     }
