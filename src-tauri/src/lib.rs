@@ -1,3 +1,4 @@
+pub mod agent;
 mod ai_client;
 mod capture;
 mod commands;
