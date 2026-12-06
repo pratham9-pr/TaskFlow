@@ -230,6 +230,42 @@ pub async fn run_migrations(db: &SqlitePool) -> Result<(), sqlx::Error> {
     db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_graph_edges_unique ON graph_edges(source_entity, target_entity, relation_type, time_bucket)")
         .await?;
 
+    db.execute(
+        r#"
+        CREATE TABLE IF NOT EXISTS agent_runs (
+            run_id        TEXT PRIMARY KEY,
+            task_prompt   TEXT NOT NULL,
+            time_range    TEXT NOT NULL DEFAULT 'all',
+            source_filter TEXT NOT NULL DEFAULT 'all',
+            status        TEXT NOT NULL,
+            final_output  TEXT,
+            created_at    TEXT NOT NULL
+        );
+        "#,
+    )
+    .await?;
+
+    db.execute(
+        r#"
+        CREATE TABLE IF NOT EXISTS agent_steps (
+            step_id       INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id        TEXT NOT NULL,
+            step_index    INTEGER NOT NULL,
+            display_label TEXT NOT NULL,
+            tool_name     TEXT,
+            tool_args     TEXT,
+            observation   TEXT,
+            is_error      INTEGER NOT NULL DEFAULT 0,
+            created_at    TEXT NOT NULL,
+            FOREIGN KEY(run_id) REFERENCES agent_runs(run_id) ON DELETE CASCADE
+        );
+        "#,
+    )
+    .await?;
+
+    db.execute("CREATE INDEX IF NOT EXISTS idx_agent_steps_run_order ON agent_steps(run_id, step_index)")
+        .await?;
+
     drop_snapshot_artifacts(db).await?;
 
     Ok(())
@@ -412,6 +448,42 @@ mod tests {
 
         // Upgrades run this function again on existing installations.
         run_migrations(&db).await.expect("idempotent migrations");
+    }
+
+    #[tokio::test]
+    async fn migrations_create_agent_tables_idempotently() {
+        let db = SqlitePool::connect("sqlite::memory:")
+            .await
+            .expect("in-memory sqlite");
+        run_migrations(&db).await.expect("initial migrations");
+        run_migrations(&db).await.expect("idempotent second migrations");
+
+        let tables: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('agent_runs', 'agent_steps')",
+        )
+        .fetch_all(&db)
+        .await
+        .expect("agent tables");
+        assert!(tables.iter().any(|name| name == "agent_runs"));
+        assert!(tables.iter().any(|name| name == "agent_steps"));
+
+        let indexes: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'agent_steps'",
+        )
+        .fetch_all(&db)
+        .await
+        .expect("agent_steps indexes");
+        assert!(indexes.iter().any(|name| name == "idx_agent_steps_run_order"));
+
+        let columns: Vec<(i64, i64, String)> =
+            sqlx::query_as("PRAGMA index_info(idx_agent_steps_run_order)")
+                .fetch_all(&db)
+                .await
+                .expect("index columns");
+        assert_eq!(
+            columns.into_iter().map(|(_, _, name)| name).collect::<Vec<_>>(),
+            vec!["run_id", "step_index"]
+        );
     }
 }
 
