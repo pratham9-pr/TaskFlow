@@ -2159,6 +2159,39 @@ pub async fn search_memory(
     })
 }
 
+#[tauri::command]
+pub async fn run_agent_harness(
+    state: State<'_, AppState>,
+    task: String,
+    time_range: Option<String>,
+    source_filter: Option<String>,
+    max_steps: Option<usize>,
+) -> Result<crate::agent::harness::HarnessResult, String> {
+    let mut config = crate::agent::harness::HarnessConfig::from_env()?;
+    if let Some(steps) = max_steps {
+        config.max_steps = steps.clamp(1, 16);
+    }
+    let result = crate::agent::harness::execute_harness(
+        &state.db,
+        &config,
+        &task,
+        time_range.as_deref().unwrap_or("all"),
+        source_filter.as_deref().unwrap_or("all"),
+    )
+    .await;
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn get_agent_run(
+    state: State<'_, AppState>,
+    run_id: String,
+) -> Result<Option<crate::agent::harness::AgentRunTrace>, String> {
+    crate::agent::harness::get_agent_run_trace(&state.db, &run_id)
+        .await
+        .map_err(|err| err.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

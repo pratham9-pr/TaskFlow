@@ -69,6 +69,71 @@ pub struct HarnessResult {
     pub output: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct AgentRunRecord {
+    pub run_id: String,
+    pub task_prompt: String,
+    pub time_range: String,
+    pub source_filter: String,
+    pub status: String,
+    pub final_output: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct AgentStepRecord {
+    pub step_id: i64,
+    pub run_id: String,
+    pub step_index: i64,
+    pub display_label: String,
+    pub tool_name: Option<String>,
+    pub tool_args: Option<String>,
+    pub observation: Option<String>,
+    pub is_error: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentRunTrace {
+    pub run: AgentRunRecord,
+    pub steps: Vec<AgentStepRecord>,
+}
+
+/// Fetch a single agent run and its ordered execution steps from SQLite.
+pub async fn get_agent_run_trace(
+    pool: &SqlitePool,
+    run_id: &str,
+) -> Result<Option<AgentRunTrace>, sqlx::Error> {
+    let run = sqlx::query_as::<_, AgentRunRecord>(
+        r#"
+        SELECT run_id, task_prompt, time_range, source_filter, status, final_output, created_at
+        FROM agent_runs
+        WHERE run_id = ?1
+        "#,
+    )
+    .bind(run_id)
+    .fetch_optional(pool)
+    .await?;
+
+    let Some(run) = run else {
+        return Ok(None);
+    };
+
+    let steps = sqlx::query_as::<_, AgentStepRecord>(
+        r#"
+        SELECT step_id, run_id, step_index, display_label, tool_name, tool_args, observation, is_error, created_at
+        FROM agent_steps
+        WHERE run_id = ?1
+        ORDER BY step_index ASC, step_id ASC
+        "#,
+    )
+    .bind(run_id)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(Some(AgentRunTrace { run, steps }))
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct AssistantToolCall {
     pub id: String,
@@ -657,5 +722,70 @@ mod tests {
                 .await
                 .expect("fetch run status");
         assert_eq!(db_status, "halted");
+    }
+
+    #[tokio::test]
+    async fn get_agent_run_trace_returns_none_or_full_ordered_trace() {
+        let db = setup_db().await;
+
+        let missing = get_agent_run_trace(&db, "does-not-exist")
+            .await
+            .expect("query missing run");
+        assert!(missing.is_none());
+
+        let script = Arc::new(Mutex::new(VecDeque::from(vec![
+            Ok(AssistantResponse {
+                content: String::new(),
+                tool_calls: vec![AssistantToolCall {
+                    id: "call_1".into(),
+                    name: "get_recent_timeline".into(),
+                    raw_arguments: r#"{"limit":3}"#.into(),
+                }],
+                raw_message: json!({"role": "assistant", "tool_calls": []}),
+            }),
+            Ok(AssistantResponse {
+                content: String::new(),
+                tool_calls: vec![AssistantToolCall {
+                    id: "call_2".into(),
+                    name: "get_recent_timeline".into(),
+                    raw_arguments: r#"{"limit":3}"#.into(),
+                }],
+                raw_message: json!({"role": "assistant", "tool_calls": []}),
+            }),
+            Ok(AssistantResponse {
+                content: "Done.".into(),
+                tool_calls: vec![],
+                raw_message: json!({"role": "assistant", "content": "Done."}),
+            }),
+        ])));
+
+        let result = execute_harness_with_completion(
+            &db,
+            &test_config(5),
+            "Summarize recent activity",
+            "7d",
+            "all",
+            |_msgs, _tools| {
+                let next = script.lock().unwrap().pop_front().expect("scripted turn");
+                async move { next }
+            },
+        )
+        .await;
+
+        let trace = get_agent_run_trace(&db, &result.run_id)
+            .await
+            .expect("query trace")
+            .expect("trace exists");
+
+        assert_eq!(trace.run.run_id, result.run_id);
+        assert_eq!(trace.run.status, "completed");
+        assert_eq!(trace.run.final_output.as_deref(), Some("Done."));
+        assert_eq!(trace.steps.len(), 2);
+        assert_eq!(trace.steps[0].step_index, 1);
+        assert_eq!(trace.steps[0].tool_name.as_deref(), Some("get_recent_timeline"));
+        assert_eq!(trace.steps[0].display_label, "Reviewing recent timeline (7d)");
+        assert!(!trace.steps[0].is_error);
+        assert_eq!(trace.steps[1].step_index, 2);
+        assert!(trace.steps[1].is_error);
     }
 }

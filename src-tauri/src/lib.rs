@@ -185,6 +185,8 @@ pub fn run() {
             commands::reject_project_candidate,
             commands::query_graph_memory,
             commands::search_memory,
+            commands::run_agent_harness,
+            commands::get_agent_run,
             commands::get_cloud_status,
             commands::save_cloud_settings,
             commands::sync_cloud_now,
