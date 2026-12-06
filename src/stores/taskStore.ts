@@ -79,6 +79,13 @@ interface TaskStore {
   fetchDocumentationHistory: (taskId: string) => Promise<void>
   searchDocumentation: (query: string) => Promise<SearchResult[]>
   searchMemory: (query: string, project?: string, limit?: number) => Promise<MemorySearchResponse>
+  runAgentHarness: (
+    task: string,
+    timeRange?: string,
+    sourceFilter?: string,
+    maxSteps?: number,
+  ) => Promise<import('../types').HarnessResult>
+  getAgentRun: (runId: string) => Promise<import('../types').AgentRunTrace | null>
 }
 
 export const useTaskStore = create<TaskStore>((set, get) => ({
@@ -369,6 +376,19 @@ export const useTaskStore = create<TaskStore>((set, get) => ({
       project: project ?? null,
       limit: limit ?? 10,
     })
+  },
+
+  runAgentHarness: async (task, timeRange = '7d', sourceFilter = 'all', maxSteps = 8) => {
+    return invoke<import('../types').HarnessResult>('run_agent_harness', {
+      task,
+      timeRange,
+      sourceFilter,
+      maxSteps,
+    })
+  },
+
+  getAgentRun: async (runId) => {
+    return invoke<import('../types').AgentRunTrace | null>('get_agent_run', { runId })
   },
 }))
 
